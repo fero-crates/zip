@@ -1,0 +1,13 @@
+[package]
+name = "zip"
+version = "0.1.0"
+description = "Pure-Fero deterministic ZIP archive reader and writer (Store + Deflate)"
+license = "MIT"
+repository = "https://github.com/fero-crates/zip"
+authors = ["Fero Contributors"]
+categories = ["compression", "encoding", "filesystem"]
+keywords = ["zip", "archive", "compression", "deflate"]
+
+[dependencies]
+compress = "0.1.0"
+crc32 = "0.1.0"

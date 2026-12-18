@@ -1,0 +1,430 @@
+//! Pure-Fero deterministic ZIP archive reader and writer (Store + Deflate)
+//! with CRC-32 verification and zip-slip path traversal protection.
+//!
+//! # Quick Start
+//!
+//! ```ignore
+//! use zip::{ZipArchive, ZipWriter};
+//!
+//! let mut w = ZipWriter::new();
+//! w.add_file("hello.txt", b"hello fero\n").unwrap();
+//! let bytes = w.finish();
+//!
+//! let archive = ZipArchive::new(bytes.as_slice()).unwrap();
+//! assert_eq!(archive.read_file("hello.txt").unwrap(), b"hello fero\n");
+//! ```
+
+use std::{fs, io::Read, path::Path};
+
+use compress::{
+    Compression,
+    read::{DeflateDecoder, DeflateEncoder},
+};
+
+const SIG_LOCAL: u32 = 0x04034b50;
+const SIG_CENTRAL: u32 = 0x02014b50;
+const SIG_EOCD: u32 = 0x06054b50;
+
+const METHOD_STORE: u16 = 0;
+const METHOD_DEFLATE: u16 = 8;
+
+// Fixed DOS timestamp (2025-01-01 00:00:00) for deterministic archives.
+const FIXED_TIME: u16 = 0;
+const FIXED_DATE: u16 = (45 << 9) | (1 << 5) | 1;
+
+struct CentralEntry {
+    name: Vec<u8>,
+    method: u16,
+    crc: u32,
+    comp_len: u32,
+    raw_len: u32,
+    offset: u32,
+}
+
+/// Deterministic in-memory ZIP archive builder.
+pub struct ZipWriter {
+    out: Vec<u8>,
+    central: Vec<CentralEntry>,
+}
+
+impl Default for ZipWriter {
+    fn default() -> ZipWriter {
+        ZipWriter::new()
+    }
+}
+
+impl ZipWriter {
+    pub fn new() -> ZipWriter {
+        ZipWriter {
+            out: Vec::new(),
+            central: Vec::new(),
+        }
+    }
+
+    /// Adds a file entry using Deflate when it shrinks the payload, else Store.
+    pub fn add_file(&mut self, name: &str, raw: &[u8]) -> Result<(), String> {
+        if !safe_rel_path(name) {
+            return Err(format!("zip: unsafe entry name '{}'", name));
+        }
+        let crc = crc32::hash(raw);
+        let mut deflated: Vec<u8> = Vec::new();
+        {
+            let mut enc = DeflateEncoder::new(raw, Compression::default());
+            enc.read_to_end(&mut deflated)
+                .map_err(|e| format!("zip: deflate {}: {}", name, e))?;
+        }
+        let (method, body) = if deflated.len() < raw.len() {
+            (METHOD_DEFLATE, deflated)
+        } else {
+            (METHOD_STORE, raw.to_vec())
+        };
+
+        let name_bytes = name.as_bytes().to_vec();
+        let offset = self.out.len() as u32;
+        let comp_len = body.len() as u32;
+        let raw_len = raw.len() as u32;
+
+        put_u32(&mut self.out, SIG_LOCAL);
+        put_u16(&mut self.out, 20);
+        put_u16(&mut self.out, 0x0800);
+        put_u16(&mut self.out, method);
+        put_u16(&mut self.out, FIXED_TIME);
+        put_u16(&mut self.out, FIXED_DATE);
+        put_u32(&mut self.out, crc);
+        put_u32(&mut self.out, comp_len);
+        put_u32(&mut self.out, raw_len);
+        put_u16(&mut self.out, name_bytes.len() as u16);
+        put_u16(&mut self.out, 0);
+        self.out.extend_from_slice(name_bytes.as_slice());
+        self.out.extend_from_slice(body.as_slice());
+
+        self.central.push(CentralEntry {
+            name: name_bytes,
+            method,
+            crc,
+            comp_len,
+            raw_len,
+            offset,
+        });
+        Ok(())
+    }
+
+    /// Finalizes the central directory and returns the complete ZIP bytes.
+    pub fn finish(mut self) -> Vec<u8> {
+        let cd_offset = self.out.len() as u32;
+        for e in self.central.iter() {
+            put_u32(&mut self.out, SIG_CENTRAL);
+            put_u16(&mut self.out, (3 << 8) | 20);
+            put_u16(&mut self.out, 20);
+            put_u16(&mut self.out, 0x0800);
+            put_u16(&mut self.out, e.method);
+            put_u16(&mut self.out, FIXED_TIME);
+            put_u16(&mut self.out, FIXED_DATE);
+            put_u32(&mut self.out, e.crc);
+            put_u32(&mut self.out, e.comp_len);
+            put_u32(&mut self.out, e.raw_len);
+            put_u16(&mut self.out, e.name.len() as u16);
+            put_u16(&mut self.out, 0);
+            put_u16(&mut self.out, 0);
+            put_u16(&mut self.out, 0);
+            put_u16(&mut self.out, 0);
+            put_u32(&mut self.out, 0o100644 << 16);
+            put_u32(&mut self.out, e.offset);
+            self.out.extend_from_slice(e.name.as_slice());
+        }
+        let cd_size = (self.out.len() as u32) - cd_offset;
+
+        put_u32(&mut self.out, SIG_EOCD);
+        put_u16(&mut self.out, 0);
+        put_u16(&mut self.out, 0);
+        put_u16(&mut self.out, self.central.len() as u16);
+        put_u16(&mut self.out, self.central.len() as u16);
+        put_u32(&mut self.out, cd_size);
+        put_u32(&mut self.out, cd_offset);
+        put_u16(&mut self.out, 0);
+        self.out
+    }
+}
+
+/// Metadata for a single entry inside a [`ZipArchive`].
+#[derive(Clone, Debug)]
+pub struct ZipEntry {
+    pub name: String,
+    pub method: u16,
+    pub crc32: u32,
+    pub compressed_size: usize,
+    pub uncompressed_size: usize,
+    local_offset: usize,
+}
+
+/// Parsed in-memory ZIP archive reader.
+pub struct ZipArchive<'a> {
+    data: &'a [u8],
+    entries: Vec<ZipEntry>,
+}
+
+impl<'a> ZipArchive<'a> {
+    /// Parses a ZIP archive's central directory, validating entry paths.
+    pub fn new(data: &'a [u8]) -> Result<ZipArchive<'a>, String> {
+        if data.len() < 22 {
+            return Err("zip: archive too short".to_string());
+        }
+        let mut eocd: Option<usize> = None;
+        let min_pos = if data.len() > 65557 {
+            data.len() - 65557
+        } else {
+            0
+        };
+        let mut p = data.len() - 22;
+        loop {
+            if rd_u32(data, p) == SIG_EOCD {
+                eocd = Some(p);
+                break;
+            }
+            if p == min_pos {
+                break;
+            }
+            p -= 1;
+        }
+        let eocd_pos = eocd.ok_or_else(|| "zip: missing end-of-central-directory".to_string())?;
+        let count = rd_u16(data, eocd_pos + 10) as usize;
+        let cd_offset = rd_u32(data, eocd_pos + 16) as usize;
+
+        let mut entries: Vec<ZipEntry> = Vec::with_capacity(count);
+        let mut pos = cd_offset;
+        for _ in 0..count {
+            if pos + 46 > data.len() || rd_u32(data, pos) != SIG_CENTRAL {
+                return Err("zip: corrupt central directory entry".to_string());
+            }
+            let method = rd_u16(data, pos + 10);
+            let want_crc = rd_u32(data, pos + 16);
+            let comp_len = rd_u32(data, pos + 20) as usize;
+            let raw_len = rd_u32(data, pos + 24) as usize;
+            let name_len = rd_u16(data, pos + 28) as usize;
+            let extra_len = rd_u16(data, pos + 30) as usize;
+            let comment_len = rd_u16(data, pos + 32) as usize;
+            let local_off = rd_u32(data, pos + 42) as usize;
+
+            if pos + 46 + name_len > data.len() {
+                return Err("zip: truncated entry name".to_string());
+            }
+            let name = std::str::from_utf8(&data[pos + 46..pos + 46 + name_len])
+                .map_err(|_| "zip: non-utf8 entry name".to_string())?;
+            pos += 46 + name_len + extra_len + comment_len;
+
+            if !safe_rel_path(name) {
+                return Err(format!("zip: unsafe path '{}'", name));
+            }
+            entries.push(ZipEntry {
+                name: name.to_string(),
+                method,
+                crc32: want_crc,
+                compressed_size: comp_len,
+                uncompressed_size: raw_len,
+                local_offset: local_off,
+            });
+        }
+        Ok(ZipArchive { data, entries })
+    }
+
+    pub fn entries(&self) -> &[ZipEntry] {
+        self.entries.as_slice()
+    }
+
+    /// Reads and verifies a single entry by its index.
+    pub fn read_entry(&self, entry: &ZipEntry) -> Result<Vec<u8>, String> {
+        let local_off = entry.local_offset;
+        if local_off + 30 > self.data.len() || rd_u32(self.data, local_off) != SIG_LOCAL {
+            return Err(format!("zip: corrupt local header for {}", entry.name));
+        }
+        let l_name = rd_u16(self.data, local_off + 26) as usize;
+        let l_extra = rd_u16(self.data, local_off + 28) as usize;
+        let body_start = local_off + 30 + l_name + l_extra;
+        if body_start + entry.compressed_size > self.data.len() {
+            return Err(format!("zip: truncated payload for {}", entry.name));
+        }
+        let comp = &self.data[body_start..body_start + entry.compressed_size];
+        let raw = if entry.method == METHOD_STORE {
+            comp.to_vec()
+        } else if entry.method == METHOD_DEFLATE {
+            let mut dec = DeflateDecoder::new(comp);
+            let mut buf: Vec<u8> = Vec::with_capacity(entry.uncompressed_size);
+            dec.read_to_end(&mut buf)
+                .map_err(|e| format!("zip: inflate {}: {}", entry.name, e))?;
+            buf
+        } else {
+            return Err(format!(
+                "zip: unsupported compression method {} for {}",
+                entry.method, entry.name
+            ));
+        };
+        if raw.len() != entry.uncompressed_size {
+            return Err(format!("zip: size mismatch for {}", entry.name));
+        }
+        if crc32::hash(raw.as_slice()) != entry.crc32 {
+            return Err(format!("zip: crc32 mismatch for {}", entry.name));
+        }
+        Ok(raw)
+    }
+
+    /// Finds and reads an entry by exact path.
+    pub fn read_file(&self, name: &str) -> Result<Vec<u8>, String> {
+        for e in self.entries.iter() {
+            if e.name == name {
+                return self.read_entry(e);
+            }
+        }
+        Err(format!("zip: entry '{}' not found", name))
+    }
+}
+
+/// Packs all clean source files in `src_dir` into a deterministic ZIP byte
+/// vector. Excludes `.git/`, `target/`, `.fero-ok`, and `.DS_Store`.
+pub fn pack_dir(src_dir: &str) -> Result<Vec<u8>, String> {
+    let mut rels: Vec<String> = Vec::new();
+    collect_files(src_dir, "", &mut rels)?;
+    rels.sort();
+
+    let mut writer = ZipWriter::new();
+    for rel in rels.iter() {
+        let full = join_path(src_dir, rel.as_str());
+        let raw = fs::read(full.as_str()).map_err(|e| format!("{}: {}", full, e))?;
+        writer.add_file(rel.as_str(), raw.as_slice())?;
+    }
+    Ok(writer.finish())
+}
+
+/// Unpacks a ZIP archive into `dest_dir`, rejecting path traversal and
+/// verifying CRC-32 on every file.
+pub fn unpack_zip(data: &[u8], dest_dir: &str) -> Result<(), String> {
+    let archive = ZipArchive::new(data)?;
+    fs::create_dir_all(dest_dir).map_err(|e| format!("{}: {}", dest_dir, e))?;
+    for e in archive.entries().iter() {
+        if e.name.ends_with("/") {
+            let d = join_path(dest_dir, e.name.as_str());
+            fs::create_dir_all(d.as_str()).map_err(|err| format!("{}: {}", d, err))?;
+            continue;
+        }
+        let raw = archive.read_entry(e)?;
+        let out_path = join_path(dest_dir, e.name.as_str());
+        if let Some(parent) = Path::new(out_path.as_str()).parent() {
+            if let Some(ps) = parent.to_str() {
+                if ps.len() > 0 {
+                    fs::create_dir_all(ps).map_err(|err| format!("{}: {}", ps, err))?;
+                }
+            }
+        }
+        fs::write(out_path.as_str(), raw.as_slice())
+            .map_err(|err| format!("{}: {}", out_path, err))?;
+    }
+    Ok(())
+}
+
+fn safe_rel_path(p: &str) -> bool {
+    if p.len() == 0 || p.starts_with("/") || p.starts_with("\\") || p.contains('\\') {
+        return false;
+    }
+    for seg in p.split('/') {
+        if seg == ".." || seg.contains(':') {
+            return false;
+        }
+    }
+    true
+}
+
+fn join_path(a: &str, b: &str) -> String {
+    if a.len() == 0 {
+        return b.to_string();
+    }
+    if a.ends_with("/") || a.ends_with("\\") {
+        format!("{}{}", a, b)
+    } else {
+        format!("{}/{}", a, b)
+    }
+}
+
+fn collect_files(root: &str, rel: &str, out: &mut Vec<String>) -> Result<(), String> {
+    let dir = if rel.len() == 0 {
+        root.to_string()
+    } else {
+        join_path(root, rel)
+    };
+    let entries = fs::read_dir(dir.as_str()).map_err(|e| format!("{}: {}", dir.as_str(), e))?;
+    for ent_res in entries {
+        let ent = ent_res.map_err(|e| format!("{}: {}", dir.as_str(), e))?;
+        let fname = ent.file_name().to_string_lossy().into_owned();
+        if fname == ".git"
+            || fname == "target"
+            || fname == ".fero-ok"
+            || fname == ".DS_Store"
+            || fname == ".work"
+        {
+            continue;
+        }
+        let child_rel = if rel.len() == 0 {
+            fname
+        } else {
+            format!("{}/{}", rel, fname)
+        };
+        let full = join_path(root, child_rel.as_str());
+        let md = fs::metadata(full.as_str()).map_err(|e| format!("{}: {}", full, e))?;
+        if md.is_dir() {
+            collect_files(root, child_rel.as_str(), out)?;
+        } else if md.is_file() {
+            out.push(child_rel);
+        }
+    }
+    Ok(())
+}
+
+fn put_u16(out: &mut Vec<u8>, v: u16) {
+    out.push((v & 0xff) as u8);
+    out.push(((v >> 8) & 0xff) as u8);
+}
+
+fn put_u32(out: &mut Vec<u8>, v: u32) {
+    out.push((v & 0xff) as u8);
+    out.push(((v >> 8) & 0xff) as u8);
+    out.push(((v >> 16) & 0xff) as u8);
+    out.push(((v >> 24) & 0xff) as u8);
+}
+
+fn rd_u16(b: &[u8], i: usize) -> u16 {
+    (b[i] as u16) | ((b[i + 1] as u16) << 8)
+}
+
+fn rd_u32(b: &[u8], i: usize) -> u32 {
+    (b[i] as u32) | ((b[i + 1] as u32) << 8) | ((b[i + 2] as u32) << 16) | ((b[i + 3] as u32) << 24)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_zip_round_trip_and_determinism() {
+        let mut w1 = ZipWriter::new();
+        w1.add_file("a.txt", b"short").unwrap();
+        let big = "hello fero zip compression! ".repeat(80);
+        w1.add_file("sub/big.txt", big.as_bytes()).unwrap();
+        let z1 = w1.finish();
+
+        let mut w2 = ZipWriter::new();
+        w2.add_file("a.txt", b"short").unwrap();
+        w2.add_file("sub/big.txt", big.as_bytes()).unwrap();
+        let z2 = w2.finish();
+        assert_eq!(z1, z2);
+
+        let ar = ZipArchive::new(z1.as_slice()).unwrap();
+        assert_eq!(ar.entries().len(), 2);
+        assert_eq!(ar.read_file("a.txt").unwrap(), b"short");
+        assert_eq!(ar.read_file("sub/big.txt").unwrap(), big.as_bytes());
+    }
+
+    #[test]
+    fn rejects_zip_slip() {
+        let mut w = ZipWriter::new();
+        assert!(w.add_file("../evil.txt", b"x").is_err());
+        assert!(w.add_file("/abs.txt", b"x").is_err());
+    }
+}
