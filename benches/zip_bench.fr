@@ -1,0 +1,94 @@
+use std::bench::{Bencher, black_box};
+
+use zip::{ZipArchive, ZipWriter};
+
+fn make_files() -> Vec<(String, Vec<u8>)> {
+    let mut files = Vec::new();
+    let line = b"pub fn handle_item(id: u64, weight: usize) -> u64 { id.wrapping_mul(31) ^ (weight as u64) }\n";
+    for idx in 0..8usize {
+        let name = format!("src/mod_{}.fr", idx);
+        let mut body = Vec::with_capacity(4096);
+        let header = format!("// Module {} generated for zip benchmark\n", idx);
+        body.extend_from_slice(header.as_bytes());
+        while body.len() < 4096 {
+            body.extend_from_slice(line);
+        }
+        body.truncate(4096);
+        files.push((name, body));
+    }
+    files
+}
+
+fn build_archive(files: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut w = ZipWriter::new();
+    for (name, body) in files.iter() {
+        w.add_file(name.as_str(), body.as_slice()).unwrap();
+    }
+    w.finish()
+}
+
+#[bench]
+fn zip_write_8x4k(b: &mut Bencher) {
+    let files = make_files();
+    let total_raw: usize = files.iter().map(|(_, data)| data.len()).sum();
+    b.set_bytes(total_raw as u64);
+    b.iter(|| {
+        let mut w = ZipWriter::new();
+        for (name, body) in files.iter() {
+            w.add_file(black_box(name.as_str()), black_box(body.as_slice()))
+                .unwrap();
+        }
+        let archive = w.finish();
+        black_box(archive.len())
+    });
+}
+
+#[bench]
+fn zip_parse_central_dir(b: &mut Bencher) {
+    let files = make_files();
+    let archive_bytes = build_archive(files.as_slice());
+    b.set_bytes(archive_bytes.len() as u64);
+    b.iter(|| {
+        let archive = ZipArchive::new(black_box(archive_bytes.as_slice())).unwrap();
+        black_box(archive.entries().len())
+    });
+}
+
+#[bench]
+fn zip_read_all_8x4k(b: &mut Bencher) {
+    let files = make_files();
+    let total_raw: usize = files.iter().map(|(_, data)| data.len()).sum();
+    let archive_bytes = build_archive(files.as_slice());
+    let archive = ZipArchive::new(archive_bytes.as_slice()).unwrap();
+
+    b.set_bytes(total_raw as u64);
+    b.iter(|| {
+        let mut sum: usize = 0;
+        for entry in archive.entries().iter() {
+            let raw = archive.read_entry(black_box(entry)).unwrap();
+            sum += raw.len();
+        }
+        black_box(sum)
+    });
+}
+
+#[bench]
+fn zip_read_single_32k(b: &mut Bencher) {
+    let mut payload = Vec::with_capacity(32 * 1024);
+    let line = b"entry=payload key=benchmark value=0123456789abcdef\n";
+    while payload.len() < 32 * 1024 {
+        payload.extend_from_slice(line);
+    }
+    payload.truncate(32 * 1024);
+
+    let mut w = ZipWriter::new();
+    w.add_file("data/payload.txt", payload.as_slice()).unwrap();
+    let archive_bytes = w.finish();
+    let archive = ZipArchive::new(archive_bytes.as_slice()).unwrap();
+
+    b.set_bytes(payload.len() as u64);
+    b.iter(|| {
+        let raw = archive.read_file(black_box("data/payload.txt")).unwrap();
+        black_box(raw.len())
+    });
+}
