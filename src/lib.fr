@@ -14,6 +14,8 @@
 //! assert_eq!(archive.read_file("hello.txt").unwrap(), b"hello fero\n");
 //! ```
 
+#![deny(missing_docs)]
+
 use std::{fs, io::Read, path::Path};
 
 use compress::{
@@ -54,6 +56,7 @@ impl Default for ZipWriter {
 }
 
 impl ZipWriter {
+    /// Creates an empty [`ZipWriter`].
     pub fn new() -> ZipWriter {
         ZipWriter {
             out: Vec::new(),
@@ -149,10 +152,15 @@ impl ZipWriter {
 /// Metadata for a single entry inside a [`ZipArchive`].
 #[derive(Clone, Debug)]
 pub struct ZipEntry {
+    /// Archive-relative entry path (forward-slash separated).
     pub name: String,
+    /// ZIP compression method (`0` for Store, `8` for Deflate).
     pub method: u16,
+    /// Expected CRC-32 checksum of the uncompressed payload.
     pub crc32: u32,
+    /// Size of the compressed payload in bytes.
     pub compressed_size: usize,
+    /// Size of the uncompressed payload in bytes.
     pub uncompressed_size: usize,
     local_offset: usize,
 }
@@ -227,6 +235,7 @@ impl<'a> ZipArchive<'a> {
         Ok(ZipArchive { data, entries })
     }
 
+    /// Returns metadata for all entries in the archive.
     pub fn entries(&self) -> &[ZipEntry] {
         self.entries.as_slice()
     }
