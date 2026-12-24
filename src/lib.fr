@@ -148,11 +148,34 @@ impl ZipWriter {
         self.out
     }
 
-    /// Packs all clean source files in `src_dir` into a deterministic ZIP byte
-    /// vector. Excludes `.git/`, `target/`, `.fero-ok`, and `.DS_Store`.
+    /// Packs all files in `src_dir` recursively into a deterministic ZIP byte
+    /// vector without excluding any paths.
     pub fn pack_dir(src_dir: &str) -> Result<Vec<u8>, String> {
+        ZipWriter::pack_dir_with(src_dir, |_, _| true)
+    }
+
+    /// Packs files in `src_dir` recursively into a deterministic ZIP byte
+    /// vector, calling `filter(rel_path, is_dir)` for each entry before adding
+    /// a file or descending into a subdirectory.
+    ///
+    /// Returning `false` skips a file or prunes an entire subdirectory.
+    ///
+    /// # Examples
+    ///
+    /// ```fero,no_run
+    /// use zip::ZipWriter;
+    ///
+    /// let bytes = ZipWriter::pack_dir_with("./my-dir", |rel, is_dir| {
+    ///     !(is_dir && (rel == ".git" || rel == "target"))
+    /// })
+    /// .unwrap();
+    /// ```
+    pub fn pack_dir_with<F>(src_dir: &str, mut filter: F) -> Result<Vec<u8>, String>
+    where
+        F: FnMut(&str, bool) -> bool,
+    {
         let mut rels: Vec<String> = Vec::new();
-        collect_files(src_dir, "", &mut rels)?;
+        collect_files(src_dir, "", &mut filter, &mut rels)?;
         rels.sort();
 
         let mut writer = ZipWriter::new();
@@ -358,7 +381,15 @@ fn join_path(a: &str, b: &str) -> String {
     }
 }
 
-fn collect_files(root: &str, rel: &str, out: &mut Vec<String>) -> Result<(), String> {
+fn collect_files<F>(
+    root: &str,
+    rel: &str,
+    filter: &mut F,
+    out: &mut Vec<String>,
+) -> Result<(), String>
+where
+    F: FnMut(&str, bool) -> bool,
+{
     let dir = if rel.is_empty() {
         root.to_string()
     } else {
@@ -368,13 +399,6 @@ fn collect_files(root: &str, rel: &str, out: &mut Vec<String>) -> Result<(), Str
     for ent_res in entries {
         let ent = ent_res.map_err(|e| format!("{}: {}", dir.as_str(), e))?;
         let fname = ent.file_name().to_string_lossy().into_owned();
-        if fname == ".git"
-            || fname == ".fero-ok"
-            || fname == ".DS_Store"
-            || (rel.is_empty() && (fname == "target" || fname == ".work"))
-        {
-            continue;
-        }
         let child_rel = if rel.is_empty() {
             fname
         } else {
@@ -383,8 +407,10 @@ fn collect_files(root: &str, rel: &str, out: &mut Vec<String>) -> Result<(), Str
         let full = join_path(root, child_rel.as_str());
         let md = fs::metadata(full.as_str()).map_err(|e| format!("{}: {}", full, e))?;
         if md.is_dir() {
-            collect_files(root, child_rel.as_str(), out)?;
-        } else if md.is_file() {
+            if filter(child_rel.as_str(), true) {
+                collect_files(root, child_rel.as_str(), filter, out)?;
+            }
+        } else if md.is_file() && filter(child_rel.as_str(), false) {
             out.push(child_rel);
         }
     }
@@ -447,6 +473,7 @@ mod tests {
         let base = std::env::temp_dir().join(format!("fero_zip_test_{}", std::process::id()));
         let src = base.join("src");
         let dst = base.join("dst");
+        let dst_filtered = base.join("dst_filtered");
         let _ = fs::remove_dir_all(&base);
 
         fs::create_dir_all(src.join("nested/target")).unwrap();
@@ -458,11 +485,12 @@ mod tests {
         )
         .unwrap();
         fs::write(src.join("nested/target/mod.fr"), b"// nested target module").unwrap();
-        fs::write(src.join("target/build.o"), b"ignored build output").unwrap();
-        fs::write(src.join(".DS_Store"), b"ignored").unwrap();
+        fs::write(src.join("target/build.o"), b"build output").unwrap();
+        fs::write(src.join(".DS_Store"), b"metadata").unwrap();
 
-        let bytes = ZipWriter::pack_dir(src.to_str().unwrap()).unwrap();
-        ZipArchive::unpack_to(bytes.as_slice(), dst.to_str().unwrap()).unwrap();
+        // pack_dir includes every file with no hardcoded exclusions.
+        let all_bytes = ZipWriter::pack_dir(src.to_str().unwrap()).unwrap();
+        ZipArchive::unpack_to(all_bytes.as_slice(), dst.to_str().unwrap()).unwrap();
 
         assert_eq!(fs::read(dst.join("hello.txt")).unwrap(), b"hello world");
         assert_eq!(
@@ -473,8 +501,29 @@ mod tests {
             fs::read(dst.join("nested/target/mod.fr")).unwrap(),
             b"// nested target module"
         );
-        assert!(!dst.join("target/build.o").exists());
-        assert!(!dst.join(".DS_Store").exists());
+        assert_eq!(
+            fs::read(dst.join("target/build.o")).unwrap(),
+            b"build output"
+        );
+        assert_eq!(fs::read(dst.join(".DS_Store")).unwrap(), b"metadata");
+
+        // pack_dir_with lets callers decide what to exclude.
+        let filtered_bytes = ZipWriter::pack_dir_with(src.to_str().unwrap(), |rel, is_dir| {
+            !(is_dir && rel == "target") && rel != ".DS_Store"
+        })
+        .unwrap();
+        ZipArchive::unpack_to(filtered_bytes.as_slice(), dst_filtered.to_str().unwrap()).unwrap();
+
+        assert_eq!(
+            fs::read(dst_filtered.join("hello.txt")).unwrap(),
+            b"hello world"
+        );
+        assert_eq!(
+            fs::read(dst_filtered.join("nested/target/mod.fr")).unwrap(),
+            b"// nested target module"
+        );
+        assert!(!dst_filtered.join("target/build.o").exists());
+        assert!(!dst_filtered.join(".DS_Store").exists());
 
         let _ = fs::remove_dir_all(&base);
     }
