@@ -1,6 +1,6 @@
 [package]
 name = "zip"
-version = "0.2.0"
+version = "0.2.1"
 description = "Pure-Fero deterministic ZIP archive reader and writer (Store + Deflate)"
 license = "MIT"
 repository = "https://github.com/fero-crates/zip"

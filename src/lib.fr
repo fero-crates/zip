@@ -369,10 +369,9 @@ fn collect_files(root: &str, rel: &str, out: &mut Vec<String>) -> Result<(), Str
         let ent = ent_res.map_err(|e| format!("{}: {}", dir.as_str(), e))?;
         let fname = ent.file_name().to_string_lossy().into_owned();
         if fname == ".git"
-            || fname == "target"
             || fname == ".fero-ok"
             || fname == ".DS_Store"
-            || fname == ".work"
+            || (rel.is_empty() && (fname == "target" || fname == ".work"))
         {
             continue;
         }
@@ -450,13 +449,16 @@ mod tests {
         let dst = base.join("dst");
         let _ = fs::remove_dir_all(&base);
 
-        fs::create_dir_all(src.join("nested")).unwrap();
+        fs::create_dir_all(src.join("nested/target")).unwrap();
+        fs::create_dir_all(src.join("target")).unwrap();
         fs::write(src.join("hello.txt"), b"hello world").unwrap();
         fs::write(
             src.join("nested/data.txt"),
             "repeat ".repeat(100).as_bytes(),
         )
         .unwrap();
+        fs::write(src.join("nested/target/mod.fr"), b"// nested target module").unwrap();
+        fs::write(src.join("target/build.o"), b"ignored build output").unwrap();
         fs::write(src.join(".DS_Store"), b"ignored").unwrap();
 
         let bytes = ZipWriter::pack_dir(src.to_str().unwrap()).unwrap();
@@ -467,6 +469,11 @@ mod tests {
             fs::read(dst.join("nested/data.txt")).unwrap(),
             "repeat ".repeat(100).as_bytes()
         );
+        assert_eq!(
+            fs::read(dst.join("nested/target/mod.fr")).unwrap(),
+            b"// nested target module"
+        );
+        assert!(!dst.join("target/build.o").exists());
         assert!(!dst.join(".DS_Store").exists());
 
         let _ = fs::remove_dir_all(&base);
