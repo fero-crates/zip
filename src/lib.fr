@@ -3,7 +3,7 @@
 //!
 //! # Quick Start
 //!
-//! ```ignore
+//! ```fero
 //! use zip::{ZipArchive, ZipWriter};
 //!
 //! let mut w = ZipWriter::new();
@@ -147,6 +147,22 @@ impl ZipWriter {
         put_u16(&mut self.out, 0);
         self.out
     }
+
+    /// Packs all clean source files in `src_dir` into a deterministic ZIP byte
+    /// vector. Excludes `.git/`, `target/`, `.fero-ok`, and `.DS_Store`.
+    pub fn pack_dir(src_dir: &str) -> Result<Vec<u8>, String> {
+        let mut rels: Vec<String> = Vec::new();
+        collect_files(src_dir, "", &mut rels)?;
+        rels.sort();
+
+        let mut writer = ZipWriter::new();
+        for rel in rels.iter() {
+            let full = join_path(src_dir, rel.as_str());
+            let raw = fs::read(full.as_str()).map_err(|e| format!("{}: {}", full, e))?;
+            writer.add_file(rel.as_str(), raw.as_slice())?;
+        }
+        Ok(writer.finish())
+    }
 }
 
 /// Metadata for a single entry inside a [`ZipArchive`].
@@ -285,48 +301,38 @@ impl<'a> ZipArchive<'a> {
         }
         Err(format!("zip: entry '{}' not found", name))
     }
-}
 
-/// Packs all clean source files in `src_dir` into a deterministic ZIP byte
-/// vector. Excludes `.git/`, `target/`, `.fero-ok`, and `.DS_Store`.
-pub fn pack_dir(src_dir: &str) -> Result<Vec<u8>, String> {
-    let mut rels: Vec<String> = Vec::new();
-    collect_files(src_dir, "", &mut rels)?;
-    rels.sort();
-
-    let mut writer = ZipWriter::new();
-    for rel in rels.iter() {
-        let full = join_path(src_dir, rel.as_str());
-        let raw = fs::read(full.as_str()).map_err(|e| format!("{}: {}", full, e))?;
-        writer.add_file(rel.as_str(), raw.as_slice())?;
-    }
-    Ok(writer.finish())
-}
-
-/// Unpacks a ZIP archive into `dest_dir`, rejecting path traversal and
-/// verifying CRC-32 on every file.
-pub fn unpack_zip(data: &[u8], dest_dir: &str) -> Result<(), String> {
-    let archive = ZipArchive::new(data)?;
-    fs::create_dir_all(dest_dir).map_err(|e| format!("{}: {}", dest_dir, e))?;
-    for e in archive.entries().iter() {
-        if e.name.ends_with('/') {
-            let d = join_path(dest_dir, e.name.as_str());
-            fs::create_dir_all(d.as_str()).map_err(|err| format!("{}: {}", d, err))?;
-            continue;
-        }
-        let raw = archive.read_entry(e)?;
-        let out_path = join_path(dest_dir, e.name.as_str());
-        if let Some(parent) = Path::new(out_path.as_str()).parent() {
-            if let Some(ps) = parent.to_str() {
-                if !ps.is_empty() {
-                    fs::create_dir_all(ps).map_err(|err| format!("{}: {}", ps, err))?;
+    /// Extracts all entries in this archive into `dest_dir`, verifying CRC-32
+    /// on every file and rejecting unsafe paths.
+    pub fn extract_to(&self, dest_dir: &str) -> Result<(), String> {
+        fs::create_dir_all(dest_dir).map_err(|e| format!("{}: {}", dest_dir, e))?;
+        for e in self.entries.iter() {
+            if e.name.ends_with('/') {
+                let d = join_path(dest_dir, e.name.as_str());
+                fs::create_dir_all(d.as_str()).map_err(|err| format!("{}: {}", d, err))?;
+                continue;
+            }
+            let raw = self.read_entry(e)?;
+            let out_path = join_path(dest_dir, e.name.as_str());
+            if let Some(parent) = Path::new(out_path.as_str()).parent() {
+                if let Some(ps) = parent.to_str() {
+                    if !ps.is_empty() {
+                        fs::create_dir_all(ps).map_err(|err| format!("{}: {}", ps, err))?;
+                    }
                 }
             }
+            fs::write(out_path.as_str(), raw.as_slice())
+                .map_err(|err| format!("{}: {}", out_path, err))?;
         }
-        fs::write(out_path.as_str(), raw.as_slice())
-            .map_err(|err| format!("{}: {}", out_path, err))?;
+        Ok(())
     }
-    Ok(())
+
+    /// Parses a ZIP archive from `data` and unpacks it into `dest_dir`,
+    /// rejecting path traversal and verifying CRC-32 on every file.
+    pub fn unpack_to(data: &'a [u8], dest_dir: &str) -> Result<(), String> {
+        let archive = ZipArchive::new(data)?;
+        archive.extract_to(dest_dir)
+    }
 }
 
 fn safe_rel_path(p: &str) -> bool {
@@ -435,5 +441,34 @@ mod tests {
         let mut w = ZipWriter::new();
         assert!(w.add_file("../evil.txt", b"x").is_err());
         assert!(w.add_file("/abs.txt", b"x").is_err());
+    }
+
+    #[test]
+    fn pack_dir_and_unpack_to_round_trip() {
+        let base = std::env::temp_dir().join(format!("fero_zip_test_{}", std::process::id()));
+        let src = base.join("src");
+        let dst = base.join("dst");
+        let _ = fs::remove_dir_all(&base);
+
+        fs::create_dir_all(src.join("nested")).unwrap();
+        fs::write(src.join("hello.txt"), b"hello world").unwrap();
+        fs::write(
+            src.join("nested/data.txt"),
+            "repeat ".repeat(100).as_bytes(),
+        )
+        .unwrap();
+        fs::write(src.join(".DS_Store"), b"ignored").unwrap();
+
+        let bytes = ZipWriter::pack_dir(src.to_str().unwrap()).unwrap();
+        ZipArchive::unpack_to(bytes.as_slice(), dst.to_str().unwrap()).unwrap();
+
+        assert_eq!(fs::read(dst.join("hello.txt")).unwrap(), b"hello world");
+        assert_eq!(
+            fs::read(dst.join("nested/data.txt")).unwrap(),
+            "repeat ".repeat(100).as_bytes()
+        );
+        assert!(!dst.join(".DS_Store").exists());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
