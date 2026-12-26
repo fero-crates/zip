@@ -16,7 +16,13 @@
 
 #![deny(missing_docs)]
 
-use std::{fs, io::Read, path::Path};
+use std::{
+    collections::HashSet,
+    fmt,
+    io::{self, Read},
+};
+#[cfg(not(target_arch = "wasm32"))]
+use std::{fs, path::Path};
 
 use compress::{
     Compression,
@@ -30,9 +36,113 @@ const SIG_EOCD: u32 = 0x06054b50;
 const METHOD_STORE: u16 = 0;
 const METHOD_DEFLATE: u16 = 8;
 
+// Cap initial allocation per entry to prevent OOM DoS from forged headers.
+const MAX_PREALLOC: usize = 1024 * 1024;
+
 // Fixed DOS timestamp (2025-01-01 00:00:00) for deterministic archives.
 const FIXED_TIME: u16 = 0;
 const FIXED_DATE: u16 = (45 << 9) | (1 << 5) | 1;
+
+/// Errors returned by ZIP archive creation, parsing, extraction, and verification.
+#[derive(Debug)]
+pub enum Error {
+    /// An entry path failed safety validation (absolute path, `..`, NUL, backslash, or drive
+    /// separator).
+    UnsafePath(String),
+    /// An archive or writer encountered a duplicate entry path.
+    DuplicateEntry(String),
+    /// The input bytes do not form a valid or supported ZIP archive.
+    InvalidArchive(String),
+    /// An entry uses a compression method other than Store (`0`) or Deflate (`8`).
+    UnsupportedMethod {
+        /// Archive-relative entry path.
+        name: String,
+        /// Unsupported ZIP compression method identifier.
+        method: u16,
+    },
+    /// The decompressed payload length did not match the entry's declared uncompressed size.
+    SizeMismatch {
+        /// Archive-relative entry path.
+        name: String,
+        /// Declared uncompressed size in bytes.
+        expected: usize,
+        /// Actual (or bounded) decoded byte count.
+        actual: usize,
+    },
+    /// The decompressed payload failed CRC-32 verification.
+    CrcMismatch {
+        /// Archive-relative entry path.
+        name: String,
+        /// Expected CRC-32 checksum from the archive header.
+        expected: u32,
+        /// Computed CRC-32 checksum of the decoded payload.
+        actual: u32,
+    },
+    /// No entry with the requested path exists in the archive.
+    EntryNotFound(String),
+    /// A standard 32-bit ZIP format limit was exceeded (entry count, filename length, or size).
+    LimitExceeded(String),
+    /// An underlying I/O or compression/decompression error occurred.
+    Io(io::Error),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Error::UnsafePath(path) => write!(f, "zip: unsafe entry path '{}'", path),
+            Error::DuplicateEntry(name) => write!(f, "zip: duplicate entry '{}'", name),
+            Error::InvalidArchive(msg) => write!(f, "zip: {}", msg),
+            Error::UnsupportedMethod { name, method } => {
+                write!(f, "zip: unsupported compression method {} for {}", method, name)
+            }
+            Error::SizeMismatch {
+                name,
+                expected,
+                actual,
+            } => {
+                write!(
+                f,
+                "zip: size mismatch for {} (expected {}, got {})",
+                name, expected, actual
+            )
+            }
+            Error::CrcMismatch {
+                name,
+                expected,
+                actual,
+            } => {
+                write!(
+                f,
+                "zip: crc32 mismatch for {} (expected {:#010x}, got {:#010x})",
+                name, expected, actual
+            )
+            }
+            Error::EntryNotFound(name) => write!(f, "zip: entry '{}' not found", name),
+            Error::LimitExceeded(msg) => write!(f, "zip: limit exceeded: {}", msg),
+            Error::Io(err) => write!(f, "zip: {}", err),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Io(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(err: io::Error) -> Error {
+        Error::Io(err)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn io_err(path: &str, err: io::Error) -> Error {
+    Error::Io(io::Error::new(err.kind(), format!("{}: {}", path, err)))
+}
 
 struct CentralEntry {
     name: Vec<u8>,
@@ -47,6 +157,8 @@ struct CentralEntry {
 pub struct ZipWriter {
     out: Vec<u8>,
     central: Vec<CentralEntry>,
+    seen: HashSet<String>,
+    cd_size: u64,
 }
 
 impl Default for ZipWriter {
@@ -61,20 +173,59 @@ impl ZipWriter {
         ZipWriter {
             out: Vec::new(),
             central: Vec::new(),
+            seen: HashSet::new(),
+            cd_size: 0,
         }
     }
 
     /// Adds a file entry using Deflate when it shrinks the payload, else Store.
-    pub fn add_file(&mut self, name: &str, raw: &[u8]) -> Result<(), String> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::UnsafePath`] if `name` is not a safe relative path,
+    /// [`Error::DuplicateEntry`] if `name` was already added,
+    /// [`Error::LimitExceeded`] if standard ZIP32 size/count limits would be
+    /// exceeded, or [`Error::Io`] if compression fails.
+    ///
+    /// # Examples
+    ///
+    /// ```fero
+    /// use zip::ZipWriter;
+    ///
+    /// let mut w = ZipWriter::new();
+    /// w.add_file("notes/readme.txt", b"hello\n").unwrap();
+    /// let bytes = w.finish();
+    /// assert!(!bytes.is_empty());
+    /// ```
+    pub fn add_file(&mut self, name: &str, raw: &[u8]) -> Result<(), Error> {
         if !safe_rel_path(name) {
-            return Err(format!("zip: unsafe entry name '{}'", name));
+            return Err(Error::UnsafePath(name.to_string()));
         }
+        if self.seen.contains(name) {
+            return Err(Error::DuplicateEntry(name.to_string()));
+        }
+        let name_bytes = name.as_bytes();
+        if name_bytes.len() > u16::MAX as usize {
+            return Err(Error::LimitExceeded(
+                "entry name exceeds 65535 bytes".to_string(),
+            ));
+        }
+        if self.central.len() >= u16::MAX as usize {
+            return Err(Error::LimitExceeded(
+                "archive exceeds 65535 entries".to_string(),
+            ));
+        }
+        if raw.len() as u64 > u32::MAX as u64 {
+            return Err(Error::LimitExceeded(
+                "uncompressed entry exceeds 4 GiB".to_string(),
+            ));
+        }
+
         let crc = crc32::hash(raw);
         let mut deflated: Vec<u8> = Vec::new();
         {
             let mut enc = DeflateEncoder::new(raw, Compression::default());
-            enc.read_to_end(&mut deflated)
-                .map_err(|e| format!("zip: deflate {}: {}", name, e))?;
+            enc.read_to_end(&mut deflated)?;
         }
         let (method, body) = if deflated.len() < raw.len() {
             (METHOD_DEFLATE, deflated)
@@ -82,7 +233,31 @@ impl ZipWriter {
             (METHOD_STORE, raw.to_vec())
         };
 
-        let name_bytes = name.as_bytes().to_vec();
+        if body.len() as u64 > u32::MAX as u64 {
+            return Err(Error::LimitExceeded(
+                "compressed entry exceeds 4 GiB".to_string(),
+            ));
+        }
+        let local_len = 30u64 + name_bytes.len() as u64 + body.len() as u64;
+        let new_out_len = (self.out.len() as u64)
+            .checked_add(local_len)
+            .ok_or_else(|| Error::LimitExceeded("archive size overflow".to_string()))?;
+        if new_out_len > u32::MAX as u64 {
+            return Err(Error::LimitExceeded(
+                "archive exceeds 4 GiB ZIP32 offset limit".to_string(),
+            ));
+        }
+        let new_cd_size = self
+            .cd_size
+            .checked_add(46u64 + name_bytes.len() as u64)
+            .ok_or_else(|| Error::LimitExceeded("central directory size overflow".to_string()))?;
+        if new_cd_size > u32::MAX as u64 {
+            return Err(Error::LimitExceeded(
+                "central directory exceeds 4 GiB".to_string(),
+            ));
+        }
+
+        let name_vec = name_bytes.to_vec();
         let offset = self.out.len() as u32;
         let comp_len = body.len() as u32;
         let raw_len = raw.len() as u32;
@@ -96,19 +271,21 @@ impl ZipWriter {
         put_u32(&mut self.out, crc);
         put_u32(&mut self.out, comp_len);
         put_u32(&mut self.out, raw_len);
-        put_u16(&mut self.out, name_bytes.len() as u16);
+        put_u16(&mut self.out, name_vec.len() as u16);
         put_u16(&mut self.out, 0);
-        self.out.extend_from_slice(name_bytes.as_slice());
+        self.out.extend_from_slice(name_vec.as_slice());
         self.out.extend_from_slice(body.as_slice());
 
         self.central.push(CentralEntry {
-            name: name_bytes,
+            name: name_vec,
             method,
             crc,
             comp_len,
             raw_len,
             offset,
         });
+        self.seen.insert(name.to_string());
+        self.cd_size = new_cd_size;
         Ok(())
     }
 
@@ -135,7 +312,7 @@ impl ZipWriter {
             put_u32(&mut self.out, e.offset);
             self.out.extend_from_slice(e.name.as_slice());
         }
-        let cd_size = (self.out.len() as u32) - cd_offset;
+        let cd_size = self.cd_size as u32;
 
         put_u32(&mut self.out, SIG_EOCD);
         put_u16(&mut self.out, 0);
@@ -148,17 +325,38 @@ impl ZipWriter {
         self.out
     }
 
-    /// Packs all files in `src_dir` recursively into a deterministic ZIP byte
-    /// vector without excluding any paths.
-    pub fn pack_dir(src_dir: &str) -> Result<Vec<u8>, String> {
+    /// Packs all regular files in `src_dir` recursively into a deterministic
+    /// ZIP byte vector without excluding any paths. Symbolic links are skipped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] on filesystem errors, or any error returned by
+    /// [`ZipWriter::add_file`].
+    ///
+    /// # Examples
+    ///
+    /// ```fero,no_run
+    /// use zip::ZipWriter;
+    ///
+    /// let bytes = ZipWriter::pack_dir("./my-dir").unwrap();
+    /// assert!(!bytes.is_empty());
+    /// ```
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn pack_dir(src_dir: &str) -> Result<Vec<u8>, Error> {
         ZipWriter::pack_dir_with(src_dir, |_, _| true)
     }
 
-    /// Packs files in `src_dir` recursively into a deterministic ZIP byte
-    /// vector, calling `filter(rel_path, is_dir)` for each entry before adding
-    /// a file or descending into a subdirectory.
+    /// Packs regular files in `src_dir` recursively into a deterministic ZIP
+    /// byte vector, calling `filter(rel_path, is_dir)` for each entry before
+    /// adding a file or descending into a subdirectory. Symbolic links are
+    /// skipped without following them.
     ///
     /// Returning `false` skips a file or prunes an entire subdirectory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] on filesystem errors, or any error returned by
+    /// [`ZipWriter::add_file`].
     ///
     /// # Examples
     ///
@@ -170,7 +368,8 @@ impl ZipWriter {
     /// })
     /// .unwrap();
     /// ```
-    pub fn pack_dir_with<F>(src_dir: &str, mut filter: F) -> Result<Vec<u8>, String>
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn pack_dir_with<F>(src_dir: &str, mut filter: F) -> Result<Vec<u8>, Error>
     where
         F: FnMut(&str, bool) -> bool,
     {
@@ -181,7 +380,7 @@ impl ZipWriter {
         let mut writer = ZipWriter::new();
         for rel in rels.iter() {
             let full = join_path(src_dir, rel.as_str());
-            let raw = fs::read(full.as_str()).map_err(|e| format!("{}: {}", full, e))?;
+            let raw = fs::read(full.as_str()).map_err(|e| io_err(full.as_str(), e))?;
             writer.add_file(rel.as_str(), raw.as_slice())?;
         }
         Ok(writer.finish())
@@ -189,19 +388,46 @@ impl ZipWriter {
 }
 
 /// Metadata for a single entry inside a [`ZipArchive`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZipEntry {
-    /// Archive-relative entry path (forward-slash separated).
-    pub name: String,
-    /// ZIP compression method (`0` for Store, `8` for Deflate).
-    pub method: u16,
-    /// Expected CRC-32 checksum of the uncompressed payload.
-    pub crc32: u32,
-    /// Size of the compressed payload in bytes.
-    pub compressed_size: usize,
-    /// Size of the uncompressed payload in bytes.
-    pub uncompressed_size: usize,
+    name: String,
+    method: u16,
+    crc32: u32,
+    compressed_size: usize,
+    uncompressed_size: usize,
     local_offset: usize,
+}
+
+impl ZipEntry {
+    /// Returns the archive-relative entry path (forward-slash separated).
+    pub fn name(&self) -> &str {
+        self.name.as_str()
+    }
+
+    /// Returns the ZIP compression method (`0` for Store, `8` for Deflate).
+    pub fn method(&self) -> u16 {
+        self.method
+    }
+
+    /// Returns the expected CRC-32 checksum of the uncompressed payload.
+    pub fn crc32(&self) -> u32 {
+        self.crc32
+    }
+
+    /// Returns the size of the compressed payload in bytes.
+    pub fn compressed_size(&self) -> usize {
+        self.compressed_size
+    }
+
+    /// Returns the declared size of the uncompressed payload in bytes.
+    pub fn uncompressed_size(&self) -> usize {
+        self.uncompressed_size
+    }
+
+    /// Returns `true` if this entry represents a directory (its name ends with `/`).
+    pub fn is_dir(&self) -> bool {
+        self.name.ends_with('/')
+    }
 }
 
 /// Parsed in-memory ZIP archive reader.
@@ -211,37 +437,93 @@ pub struct ZipArchive<'a> {
 }
 
 impl<'a> ZipArchive<'a> {
-    /// Parses a ZIP archive's central directory, validating entry paths.
-    pub fn new(data: &'a [u8]) -> Result<ZipArchive<'a>, String> {
+    /// Parses a ZIP archive's central directory, validating structure, entry
+    /// paths, and uniqueness.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidArchive`] if the archive is truncated, corrupt,
+    /// multi-disk, or contains non-UTF-8 entry names; [`Error::UnsafePath`] if
+    /// any entry path fails traversal checks; or [`Error::DuplicateEntry`] if
+    /// two entries share the same name.
+    ///
+    /// # Examples
+    ///
+    /// ```fero
+    /// use zip::{ZipArchive, ZipWriter};
+    ///
+    /// let mut w = ZipWriter::new();
+    /// w.add_file("a.txt", b"hello").unwrap();
+    /// let bytes = w.finish();
+    ///
+    /// let archive = ZipArchive::new(bytes.as_slice()).unwrap();
+    /// assert_eq!(archive.entries().len(), 1);
+    /// assert_eq!(archive.entries()[0].name(), "a.txt");
+    /// ```
+    pub fn new(data: &'a [u8]) -> Result<ZipArchive<'a>, Error> {
         if data.len() < 22 {
-            return Err("zip: archive too short".to_string());
+            return Err(Error::InvalidArchive("archive too short".to_string()));
         }
         let mut eocd: Option<usize> = None;
-        let min_pos = if data.len() > 65557 {
-            data.len() - 65557
-        } else {
-            0
-        };
+        let min_pos = data.len().saturating_sub(65557);
         let mut p = data.len() - 22;
         loop {
             if rd_u32(data, p) == SIG_EOCD {
-                eocd = Some(p);
-                break;
+                let comment_len = rd_u16(data, p + 20) as usize;
+                if data.len() - (p + 22) == comment_len {
+                    eocd = Some(p);
+                    break;
+                }
             }
             if p == min_pos {
                 break;
             }
             p -= 1;
         }
-        let eocd_pos = eocd.ok_or_else(|| "zip: missing end-of-central-directory".to_string())?;
+        let eocd_pos = eocd
+            .ok_or_else(|| Error::InvalidArchive("missing end-of-central-directory".to_string()))?;
+
+        let disk_num = rd_u16(data, eocd_pos + 4);
+        let cd_disk = rd_u16(data, eocd_pos + 6);
+        let disk_entries = rd_u16(data, eocd_pos + 8) as usize;
         let count = rd_u16(data, eocd_pos + 10) as usize;
+        let cd_size = rd_u32(data, eocd_pos + 12) as usize;
         let cd_offset = rd_u32(data, eocd_pos + 16) as usize;
 
+        if disk_num != 0 || cd_disk != 0 || disk_entries != count {
+            return Err(Error::InvalidArchive(
+                "multi-disk archives are not supported".to_string(),
+            ));
+        }
+
+        let cd_end = cd_offset.checked_add(cd_size).ok_or_else(|| {
+            Error::InvalidArchive("central directory offset overflow".to_string())
+        })?;
+        if cd_end > eocd_pos {
+            return Err(Error::InvalidArchive(
+                "central directory extends past end-of-central-directory".to_string(),
+            ));
+        }
+        let min_cd_bytes = count
+            .checked_mul(46)
+            .ok_or_else(|| Error::InvalidArchive("entry count overflow".to_string()))?;
+        if min_cd_bytes > cd_size {
+            return Err(Error::InvalidArchive(
+                "central directory too small for declared entry count".to_string(),
+            ));
+        }
+
         let mut entries: Vec<ZipEntry> = Vec::with_capacity(count);
+        let mut seen: HashSet<String> = HashSet::with_capacity(count);
         let mut pos = cd_offset;
         for _ in 0..count {
-            if pos + 46 > data.len() || rd_u32(data, pos) != SIG_CENTRAL {
-                return Err("zip: corrupt central directory entry".to_string());
+            let hdr_end = pos.checked_add(46).ok_or_else(|| {
+                Error::InvalidArchive("central directory offset overflow".to_string())
+            })?;
+            if hdr_end > cd_end || rd_u32(data, pos) != SIG_CENTRAL {
+                return Err(Error::InvalidArchive(
+                    "corrupt central directory entry".to_string(),
+                ));
             }
             let method = rd_u16(data, pos + 10);
             let want_crc = rd_u32(data, pos + 16);
@@ -252,15 +534,33 @@ impl<'a> ZipArchive<'a> {
             let comment_len = rd_u16(data, pos + 32) as usize;
             let local_off = rd_u32(data, pos + 42) as usize;
 
-            if pos + 46 + name_len > data.len() {
-                return Err("zip: truncated entry name".to_string());
+            let name_end = hdr_end
+                .checked_add(name_len)
+                .ok_or_else(|| Error::InvalidArchive("entry name length overflow".to_string()))?;
+            if name_end > cd_end {
+                return Err(Error::InvalidArchive("truncated entry name".to_string()));
             }
-            let name = std::str::from_utf8(&data[pos + 46..pos + 46 + name_len])
-                .map_err(|_| "zip: non-utf8 entry name".to_string())?;
-            pos += 46 + name_len + extra_len + comment_len;
+            let next_pos = name_end
+                .checked_add(extra_len)
+                .and_then(|v| v.checked_add(comment_len))
+                .ok_or_else(|| {
+                    Error::InvalidArchive("central directory entry length overflow".to_string())
+                })?;
+            if next_pos > cd_end {
+                return Err(Error::InvalidArchive(
+                    "truncated central directory entry".to_string(),
+                ));
+            }
+
+            let name = std::str::from_utf8(&data[hdr_end..name_end])
+                .map_err(|_| Error::InvalidArchive("non-utf8 entry name".to_string()))?;
+            pos = next_pos;
 
             if !safe_rel_path(name) {
-                return Err(format!("zip: unsafe path '{}'", name));
+                return Err(Error::UnsafePath(name.to_string()));
+            }
+            if !seen.insert(name.to_string()) {
+                return Err(Error::DuplicateEntry(name.to_string()));
             }
             entries.push(ZipEntry {
                 name: name.to_string(),
@@ -271,6 +571,11 @@ impl<'a> ZipArchive<'a> {
                 local_offset: local_off,
             });
         }
+        if pos != cd_end {
+            return Err(Error::InvalidArchive(
+                "central directory size mismatch".to_string(),
+            ));
+        }
         Ok(ZipArchive { data, entries })
     }
 
@@ -279,60 +584,178 @@ impl<'a> ZipArchive<'a> {
         self.entries.as_slice()
     }
 
-    /// Reads and verifies a single entry by its index.
-    pub fn read_entry(&self, entry: &ZipEntry) -> Result<Vec<u8>, String> {
+    /// Reads, decompresses, and verifies the payload of the given [`ZipEntry`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidArchive`] if the local header or payload is
+    /// corrupt or truncated, [`Error::UnsupportedMethod`] if the compression
+    /// method is not Store or Deflate, [`Error::Io`] on inflate failure,
+    /// [`Error::SizeMismatch`] if the decoded byte count does not match the
+    /// declared uncompressed size, or [`Error::CrcMismatch`] if CRC-32
+    /// verification fails.
+    ///
+    /// # Examples
+    ///
+    /// ```fero
+    /// use zip::{ZipArchive, ZipWriter};
+    ///
+    /// let mut w = ZipWriter::new();
+    /// w.add_file("msg.txt", b"hello zip").unwrap();
+    /// let bytes = w.finish();
+    ///
+    /// let archive = ZipArchive::new(bytes.as_slice()).unwrap();
+    /// let entry = &archive.entries()[0];
+    /// assert_eq!(archive.read_entry(entry).unwrap(), b"hello zip");
+    /// ```
+    pub fn read_entry(&self, entry: &ZipEntry) -> Result<Vec<u8>, Error> {
         let local_off = entry.local_offset;
-        if local_off + 30 > self.data.len() || rd_u32(self.data, local_off) != SIG_LOCAL {
-            return Err(format!("zip: corrupt local header for {}", entry.name));
+        let local_hdr_end = local_off.checked_add(30).ok_or_else(|| {
+            Error::InvalidArchive(format!("local header offset overflow for {}", entry.name))
+        })?;
+        if local_hdr_end > self.data.len() || rd_u32(self.data, local_off) != SIG_LOCAL {
+            return Err(Error::InvalidArchive(
+                format!(
+                "corrupt local header for {}",
+                entry.name
+            ),
+            ));
+        }
+        let l_method = rd_u16(self.data, local_off + 8);
+        if l_method != entry.method {
+            return Err(Error::InvalidArchive(
+                format!(
+                "local header method mismatch for {}",
+                entry.name
+            ),
+            ));
         }
         let l_name = rd_u16(self.data, local_off + 26) as usize;
         let l_extra = rd_u16(self.data, local_off + 28) as usize;
-        let body_start = local_off + 30 + l_name + l_extra;
-        if body_start + entry.compressed_size > self.data.len() {
-            return Err(format!("zip: truncated payload for {}", entry.name));
+        let l_name_end = local_hdr_end.checked_add(l_name).ok_or_else(|| {
+            Error::InvalidArchive(format!("local header name overflow for {}", entry.name))
+        })?;
+        let body_start = l_name_end.checked_add(l_extra).ok_or_else(|| {
+            Error::InvalidArchive(format!("local header extra overflow for {}", entry.name))
+        })?;
+        let body_end = body_start
+            .checked_add(entry.compressed_size)
+            .ok_or_else(|| {
+                Error::InvalidArchive(format!("payload offset overflow for {}", entry.name))
+            })?;
+        if body_end > self.data.len() {
+            return Err(Error::InvalidArchive(
+                format!(
+                "truncated payload for {}",
+                entry.name
+            ),
+            ));
         }
-        let comp = &self.data[body_start..body_start + entry.compressed_size];
+        if &self.data[local_hdr_end..l_name_end] != entry.name.as_bytes() {
+            return Err(Error::InvalidArchive(
+                format!(
+                "local header filename mismatch for {}",
+                entry.name
+            ),
+            ));
+        }
+        let comp = &self.data[body_start..body_end];
         let raw = if entry.method == METHOD_STORE {
+            if comp.len() != entry.uncompressed_size {
+                return Err(Error::SizeMismatch {
+                    name: entry.name.clone(),
+                    expected: entry.uncompressed_size,
+                    actual: comp.len(),
+                });
+            }
             comp.to_vec()
         } else if entry.method == METHOD_DEFLATE {
-            let mut dec = DeflateDecoder::new(comp);
-            let mut buf: Vec<u8> = Vec::with_capacity(entry.uncompressed_size);
-            dec.read_to_end(&mut buf)
-                .map_err(|e| format!("zip: inflate {}: {}", entry.name, e))?;
+            let cap = std::cmp::min(entry.uncompressed_size, MAX_PREALLOC);
+            let limit = (entry.uncompressed_size as u64).saturating_add(1);
+            let mut dec = DeflateDecoder::new(comp).take(limit);
+            let mut buf: Vec<u8> = Vec::with_capacity(cap);
+            dec.read_to_end(&mut buf)?;
             buf
         } else {
-            return Err(format!(
-                "zip: unsupported compression method {} for {}",
-                entry.method, entry.name
-            ));
+            return Err(Error::UnsupportedMethod {
+                name: entry.name.clone(),
+                method: entry.method,
+            });
         };
         if raw.len() != entry.uncompressed_size {
-            return Err(format!("zip: size mismatch for {}", entry.name));
+            return Err(Error::SizeMismatch {
+                name: entry.name.clone(),
+                expected: entry.uncompressed_size,
+                actual: raw.len(),
+            });
         }
-        if crc32::hash(raw.as_slice()) != entry.crc32 {
-            return Err(format!("zip: crc32 mismatch for {}", entry.name));
+        let actual_crc = crc32::hash(raw.as_slice());
+        if actual_crc != entry.crc32 {
+            return Err(Error::CrcMismatch {
+                name: entry.name.clone(),
+                expected: entry.crc32,
+                actual: actual_crc,
+            });
         }
         Ok(raw)
     }
 
     /// Finds and reads an entry by exact path.
-    pub fn read_file(&self, name: &str) -> Result<Vec<u8>, String> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::EntryNotFound`] if no entry matches `name`, or any
+    /// error returned by [`ZipArchive::read_entry`].
+    ///
+    /// # Examples
+    ///
+    /// ```fero
+    /// use zip::{ZipArchive, ZipWriter};
+    ///
+    /// let mut w = ZipWriter::new();
+    /// w.add_file("dir/data.txt", b"payload").unwrap();
+    /// let bytes = w.finish();
+    ///
+    /// let archive = ZipArchive::new(bytes.as_slice()).unwrap();
+    /// assert_eq!(archive.read_file("dir/data.txt").unwrap(), b"payload");
+    /// assert!(archive.read_file("missing.txt").is_err());
+    /// ```
+    pub fn read_file(&self, name: &str) -> Result<Vec<u8>, Error> {
         for e in self.entries.iter() {
             if e.name == name {
                 return self.read_entry(e);
             }
         }
-        Err(format!("zip: entry '{}' not found", name))
+        Err(Error::EntryNotFound(name.to_string()))
     }
 
     /// Extracts all entries in this archive into `dest_dir`, verifying CRC-32
     /// on every file and rejecting unsafe paths.
-    pub fn extract_to(&self, dest_dir: &str) -> Result<(), String> {
-        fs::create_dir_all(dest_dir).map_err(|e| format!("{}: {}", dest_dir, e))?;
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] on filesystem errors, or any verification error
+    /// returned by [`ZipArchive::read_entry`].
+    ///
+    /// # Examples
+    ///
+    /// ```fero,no_run
+    /// use zip::{ZipArchive, ZipWriter};
+    ///
+    /// let mut w = ZipWriter::new();
+    /// w.add_file("hello.txt", b"hello\n").unwrap();
+    /// let bytes = w.finish();
+    ///
+    /// let archive = ZipArchive::new(bytes.as_slice()).unwrap();
+    /// archive.extract_to("./out-dir").unwrap();
+    /// ```
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn extract_to(&self, dest_dir: &str) -> Result<(), Error> {
+        fs::create_dir_all(dest_dir).map_err(|e| io_err(dest_dir, e))?;
         for e in self.entries.iter() {
-            if e.name.ends_with('/') {
+            if e.is_dir() {
                 let d = join_path(dest_dir, e.name.as_str());
-                fs::create_dir_all(d.as_str()).map_err(|err| format!("{}: {}", d, err))?;
+                fs::create_dir_all(d.as_str()).map_err(|err| io_err(d.as_str(), err))?;
                 continue;
             }
             let raw = self.read_entry(e)?;
@@ -340,36 +763,60 @@ impl<'a> ZipArchive<'a> {
             if let Some(parent) = Path::new(out_path.as_str()).parent() {
                 if let Some(ps) = parent.to_str() {
                     if !ps.is_empty() {
-                        fs::create_dir_all(ps).map_err(|err| format!("{}: {}", ps, err))?;
+                        fs::create_dir_all(ps).map_err(|err| io_err(ps, err))?;
                     }
                 }
             }
             fs::write(out_path.as_str(), raw.as_slice())
-                .map_err(|err| format!("{}: {}", out_path, err))?;
+                .map_err(|err| io_err(out_path.as_str(), err))?;
         }
         Ok(())
     }
 
     /// Parses a ZIP archive from `data` and unpacks it into `dest_dir`,
     /// rejecting path traversal and verifying CRC-32 on every file.
-    pub fn unpack_to(data: &'a [u8], dest_dir: &str) -> Result<(), String> {
+    ///
+    /// # Errors
+    ///
+    /// Returns any error produced by [`ZipArchive::new`] or
+    /// [`ZipArchive::extract_to`].
+    ///
+    /// # Examples
+    ///
+    /// ```fero,no_run
+    /// use zip::{ZipArchive, ZipWriter};
+    ///
+    /// let mut w = ZipWriter::new();
+    /// w.add_file("hello.txt", b"hello\n").unwrap();
+    /// let bytes = w.finish();
+    ///
+    /// ZipArchive::unpack_to(bytes.as_slice(), "./out-dir").unwrap();
+    /// ```
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn unpack_to(data: &'a [u8], dest_dir: &str) -> Result<(), Error> {
         let archive = ZipArchive::new(data)?;
         archive.extract_to(dest_dir)
     }
 }
 
 fn safe_rel_path(p: &str) -> bool {
-    if p.is_empty() || p.starts_with('/') || p.starts_with('\\') || p.contains('\\') {
+    if p.is_empty()
+        || p.starts_with('/')
+        || p.starts_with('\\')
+        || p.contains('\\')
+        || p.contains('\0')
+    {
         return false;
     }
     for seg in p.split('/') {
-        if seg == ".." || seg.contains(':') {
+        if seg == ".." || seg == "." || seg.contains(':') {
             return false;
         }
     }
     true
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn join_path(a: &str, b: &str) -> String {
     if a.is_empty() {
         return b.to_string();
@@ -381,12 +828,13 @@ fn join_path(a: &str, b: &str) -> String {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn collect_files<F>(
     root: &str,
     rel: &str,
     filter: &mut F,
     out: &mut Vec<String>,
-) -> Result<(), String>
+) -> Result<(), Error>
 where
     F: FnMut(&str, bool) -> bool,
 {
@@ -395,9 +843,9 @@ where
     } else {
         join_path(root, rel)
     };
-    let entries = fs::read_dir(dir.as_str()).map_err(|e| format!("{}: {}", dir.as_str(), e))?;
+    let entries = fs::read_dir(dir.as_str()).map_err(|e| io_err(dir.as_str(), e))?;
     for ent_res in entries {
-        let ent = ent_res.map_err(|e| format!("{}: {}", dir.as_str(), e))?;
+        let ent = ent_res.map_err(|e| io_err(dir.as_str(), e))?;
         let fname = ent.file_name().to_string_lossy().into_owned();
         let child_rel = if rel.is_empty() {
             fname
@@ -405,7 +853,10 @@ where
             format!("{}/{}", rel, fname)
         };
         let full = join_path(root, child_rel.as_str());
-        let md = fs::metadata(full.as_str()).map_err(|e| format!("{}: {}", full, e))?;
+        let md = fs::symlink_metadata(full.as_str()).map_err(|e| io_err(full.as_str(), e))?;
+        if md.is_symlink() {
+            continue;
+        }
         if md.is_dir() {
             if filter(child_rel.as_str(), true) {
                 collect_files(root, child_rel.as_str(), filter, out)?;
@@ -457,17 +908,45 @@ mod tests {
 
         let ar = ZipArchive::new(z1.as_slice()).unwrap();
         assert_eq!(ar.entries().len(), 2);
+        assert_eq!(ar.entries()[0].name(), "a.txt");
+        assert_eq!(ar.entries()[0].method(), METHOD_STORE);
+        assert_eq!(ar.entries()[1].name(), "sub/big.txt");
+        assert_eq!(ar.entries()[1].method(), METHOD_DEFLATE);
+        assert!(ar.entries()[1].compressed_size() < ar.entries()[1].uncompressed_size());
         assert_eq!(ar.read_file("a.txt").unwrap(), b"short");
         assert_eq!(ar.read_file("sub/big.txt").unwrap(), big.as_bytes());
     }
 
     #[test]
-    fn rejects_zip_slip() {
+    fn rejects_zip_slip_and_nul() {
         let mut w = ZipWriter::new();
-        assert!(w.add_file("../evil.txt", b"x").is_err());
-        assert!(w.add_file("/abs.txt", b"x").is_err());
+        assert!(matches!(
+            w.add_file("../evil.txt", b"x"),
+            Err(Error::UnsafePath(_))
+        ));
+        assert!(matches!(
+            w.add_file("/abs.txt", b"x"),
+            Err(Error::UnsafePath(_))
+        ));
+        assert!(matches!(
+            w.add_file("a\\b.txt", b"x"),
+            Err(Error::UnsafePath(_))
+        ));
+        assert!(matches!(
+            w.add_file("a\0b.txt", b"x"),
+            Err(Error::UnsafePath(_))
+        ));
+        assert!(matches!(
+            w.add_file("./rel.txt", b"x"),
+            Err(Error::UnsafePath(_))
+        ));
+        assert!(matches!(
+            w.add_file("C:drive.txt", b"x"),
+            Err(Error::UnsafePath(_))
+        ));
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn pack_dir_and_unpack_to_round_trip() {
         let base = std::env::temp_dir().join(format!("fero_zip_test_{}", std::process::id()));

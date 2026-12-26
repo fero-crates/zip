@@ -1,6 +1,6 @@
 [package]
 name = "zip"
-version = "0.3.0"
+version = "0.4.0"
 description = "Pure-Fero deterministic ZIP archive reader and writer (Store + Deflate)"
 license = "MIT"
 repository = "https://github.com/fero-crates/zip"
@@ -9,5 +9,5 @@ categories = ["compression", "encoding", "filesystem"]
 keywords = ["zip", "archive", "compression", "deflate"]
 
 [dependencies]
-compress = "0.2.0"
+compress = { version = "0.2.0", default-features = false }
 crc32 = "0.2.0"

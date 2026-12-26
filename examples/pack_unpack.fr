@@ -1,0 +1,55 @@
+#[cfg(not(target_arch = "wasm32"))]
+mod demo {
+    use std::fs;
+
+    use zip::{Error, ZipArchive, ZipWriter};
+
+    pub(crate) fn run() -> Result<(), Error> {
+        let base = std::env::temp_dir().join(format!("fero_zip_example_{}", std::process::id()));
+        let src = base.join("project");
+        let dst = base.join("unpacked");
+        let _ = fs::remove_dir_all(&base);
+
+        fs::create_dir_all(src.join("src"))?;
+        fs::create_dir_all(src.join("target"))?;
+        fs::write(src.join("fero.toml"), b"[package]\nname = \"demo\"\n")?;
+        fs::write(
+            src.join("src/main.fr"),
+            b"fn main() { println!(\"hello\"); }\n",
+        )?;
+        fs::write(src.join("target/scratch.o"), b"ignored build artifact")?;
+
+        // Pack the project directory while pruning `target/`.
+        let archive_bytes = ZipWriter::pack_dir_with(src.to_str().unwrap(), |rel, is_dir| {
+            !(is_dir && rel == "target")
+        })?;
+
+        let archive = ZipArchive::new(archive_bytes.as_slice())?;
+        println!("packed {} entries ({} bytes)", archive.entries().len(), archive_bytes.len());
+        for entry in archive.entries().iter() {
+            println!(
+                "  {} ({} -> {} bytes, crc32={:#010x})",
+                entry.name(),
+                entry.uncompressed_size(),
+                entry.compressed_size(),
+                entry.crc32()
+            );
+        }
+
+        // Extract and verify all files.
+        archive.extract_to(dst.to_str().unwrap())?;
+        assert!(dst.join("src/main.fr").exists());
+        assert!(!dst.join("target/scratch.o").exists());
+
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn main() {
+    demo::run().unwrap();
+}
+
+#[cfg(target_arch = "wasm32")]
+fn main() {}

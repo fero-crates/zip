@@ -1,0 +1,246 @@
+use zip::{Error, ZipArchive, ZipWriter};
+
+fn write_u16_le(buf: &mut [u8], off: usize, v: u16) {
+    buf[off] = (v & 0xff) as u8;
+    buf[off + 1] = ((v >> 8) & 0xff) as u8;
+}
+
+fn write_u32_le(buf: &mut [u8], off: usize, v: u32) {
+    buf[off] = (v & 0xff) as u8;
+    buf[off + 1] = ((v >> 8) & 0xff) as u8;
+    buf[off + 2] = ((v >> 16) & 0xff) as u8;
+    buf[off + 3] = ((v >> 24) & 0xff) as u8;
+}
+
+fn read_u32_le(buf: &[u8], off: usize) -> u32 {
+    (buf[off] as u32)
+        | ((buf[off + 1] as u32) << 8)
+        | ((buf[off + 2] as u32) << 16)
+        | ((buf[off + 3] as u32) << 24)
+}
+
+fn assert_std_error<E: std::error::Error>(err: &E) {
+    assert!(!err.to_string().is_empty());
+}
+
+#[test]
+fn empty_archive_round_trip() {
+    let bytes = ZipWriter::new().finish();
+    let archive = ZipArchive::new(bytes.as_slice()).unwrap();
+    assert!(archive.entries().is_empty());
+    let err = archive.read_file("missing.txt").unwrap_err();
+    assert_std_error(&err);
+    assert!(matches!(err, Error::EntryNotFound(_)));
+}
+
+#[test]
+fn duplicate_entry_rejected_by_writer_and_reader() {
+    let mut w = ZipWriter::new();
+    w.add_file("dup.txt", b"first").unwrap();
+    let err = w.add_file("dup.txt", b"second").unwrap_err();
+    assert!(matches!(err, Error::DuplicateEntry(_)));
+
+    // Build an archive with two distinct names of equal length, then patch
+    // the second central directory name to create a duplicate on disk.
+    let mut w2 = ZipWriter::new();
+    w2.add_file("aaa.txt", b"1").unwrap();
+    w2.add_file("bbb.txt", b"2").unwrap();
+    let mut bytes = w2.finish();
+    let eocd_pos = bytes.len() - 22;
+    let cd_off = read_u32_le(bytes.as_slice(), eocd_pos + 16) as usize;
+    // First CD entry is 46 + 7 = 53 bytes; second CD name starts at cd_off + 53 + 46.
+    let second_name_off = cd_off + 53 + 46;
+    bytes[second_name_off..second_name_off + 7].copy_from_slice(b"aaa.txt");
+
+    let err2 = ZipArchive::new(bytes.as_slice()).err().unwrap();
+    assert!(matches!(err2, Error::DuplicateEntry(_)));
+}
+
+#[test]
+fn oversized_entry_name_rejected() {
+    let mut w = ZipWriter::new();
+    let long_name = "a".repeat(65536);
+    let err = w.add_file(long_name.as_str(), b"x").unwrap_err();
+    assert!(matches!(err, Error::LimitExceeded(_)));
+}
+
+#[test]
+fn eocd_signature_inside_archive_comment_is_ignored() {
+    let mut w = ZipWriter::new();
+    w.add_file("hello.txt", b"hello comment").unwrap();
+    let mut bytes = w.finish();
+    let eocd_pos = bytes.len() - 22;
+
+    // Append a 32-byte comment containing a fake EOCD signature (0x06054b50).
+    let mut comment = Vec::new();
+    comment.extend_from_slice(b"prefix");
+    comment.extend_from_slice(&[0x50u8, 0x4b, 0x05, 0x06]);
+    comment.resize(32, 0);
+
+    write_u16_le(bytes.as_mut_slice(), eocd_pos + 20, comment.len() as u16);
+    bytes.extend_from_slice(comment.as_slice());
+
+    let archive = ZipArchive::new(bytes.as_slice()).unwrap();
+    assert_eq!(archive.read_file("hello.txt").unwrap(), b"hello comment");
+}
+
+#[test]
+fn rejects_corrupt_truncated_and_multidisk_archives() {
+    assert!(matches!(
+        ZipArchive::new(b"short"),
+        Err(Error::InvalidArchive(_))
+    ));
+    assert!(matches!(
+        ZipArchive::new(&[0u8; 32]),
+        Err(Error::InvalidArchive(_))
+    ));
+
+    let mut w = ZipWriter::new();
+    w.add_file("f.txt", b"content").unwrap();
+    let valid = w.finish();
+
+    // Multi-disk header rejected.
+    let mut multidisk = valid.clone();
+    let eocd_pos = multidisk.len() - 22;
+    write_u16_le(multidisk.as_mut_slice(), eocd_pos + 4, 1);
+    assert!(matches!(
+        ZipArchive::new(multidisk.as_slice()),
+        Err(Error::InvalidArchive(_))
+    ));
+
+    // Corrupt central directory signature rejected.
+    let mut bad_cd = valid.clone();
+    let cd_off = read_u32_le(bad_cd.as_slice(), eocd_pos + 16) as usize;
+    bad_cd[cd_off] ^= 0xff;
+    assert!(matches!(
+        ZipArchive::new(bad_cd.as_slice()),
+        Err(Error::InvalidArchive(_))
+    ));
+
+    // Corrupt local header rejected on read_entry.
+    let mut bad_local = valid.clone();
+    bad_local[0] ^= 0xff;
+    let ar = ZipArchive::new(bad_local.as_slice()).unwrap();
+    assert!(matches!(
+        ar.read_file("f.txt"),
+        Err(Error::InvalidArchive(_))
+    ));
+
+    // Truncated payload rejected on read_entry.
+    let mut trunc_payload = valid.clone();
+    write_u32_le(trunc_payload.as_mut_slice(), cd_off + 20, 99999);
+    let ar2 = ZipArchive::new(trunc_payload.as_slice()).unwrap();
+    assert!(matches!(
+        ar2.read_file("f.txt"),
+        Err(Error::InvalidArchive(_))
+    ));
+}
+
+#[test]
+fn detects_crc_mismatch_and_unsupported_method() {
+    let mut w = ZipWriter::new();
+    w.add_file("plain.txt", b"abcdef").unwrap();
+    let valid = w.finish();
+    let eocd_pos = valid.len() - 22;
+    let cd_off = read_u32_le(valid.as_slice(), eocd_pos + 16) as usize;
+
+    // Flip CRC-32 in central directory.
+    let mut bad_crc = valid.clone();
+    bad_crc[cd_off + 16] ^= 0x01;
+    let ar = ZipArchive::new(bad_crc.as_slice()).unwrap();
+    assert!(matches!(
+        ar.read_file("plain.txt"),
+        Err(Error::CrcMismatch { .. })
+    ));
+
+    // Set unsupported compression method (99) in both local and central headers.
+    let mut bad_method = valid.clone();
+    write_u16_le(bad_method.as_mut_slice(), 8, 99);
+    write_u16_le(bad_method.as_mut_slice(), cd_off + 10, 99);
+    let ar2 = ZipArchive::new(bad_method.as_slice()).unwrap();
+    assert!(matches!(
+        ar2.read_file("plain.txt"),
+        Err(Error::UnsupportedMethod { method: 99, .. })
+    ));
+}
+
+#[test]
+fn zip_bomb_and_forged_uncompressed_size_protection() {
+    let big = "aaaaaaaaaaaaaaaaaaaa".repeat(200);
+    let mut w = ZipWriter::new();
+    w.add_file("bomb.txt", big.as_bytes()).unwrap();
+    let valid = w.finish();
+    let eocd_pos = valid.len() - 22;
+    let cd_off = read_u32_le(valid.as_slice(), eocd_pos + 16) as usize;
+
+    // 1. Forged 4 GiB uncompressed_size must NOT OOM and must fail with SizeMismatch.
+    let mut huge_decl = valid.clone();
+    write_u32_le(huge_decl.as_mut_slice(), cd_off + 24, u32::MAX);
+    let ar_huge = ZipArchive::new(huge_decl.as_slice()).unwrap();
+    assert!(matches!(
+        ar_huge.read_file("bomb.txt"),
+        Err(Error::SizeMismatch { .. })
+    ));
+
+    // 2. Deflated stream expanding past declared uncompressed_size stops early at expected + 1.
+    let mut tiny_decl = valid.clone();
+    write_u32_le(tiny_decl.as_mut_slice(), cd_off + 24, 10);
+    let ar_tiny = ZipArchive::new(tiny_decl.as_slice()).unwrap();
+    match ar_tiny.read_file("bomb.txt") {
+        Err(Error::SizeMismatch {
+            expected: 10,
+            actual: 11,
+            ..
+        }) => {}
+        other => panic!("expected bounded SizeMismatch(10, 11), got {:?}", other),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn directory_entries_and_extract_to() {
+    use std::fs;
+
+    let mut w = ZipWriter::new();
+    w.add_file("empty_dir/", b"").unwrap();
+    w.add_file("sub/file.txt", b"inside").unwrap();
+    let bytes = w.finish();
+
+    let archive = ZipArchive::new(bytes.as_slice()).unwrap();
+    assert!(archive.entries()[0].is_dir());
+    assert!(!archive.entries()[1].is_dir());
+
+    let dst = std::env::temp_dir().join(format!("fero_zip_dir_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dst);
+    archive.extract_to(dst.to_str().unwrap()).unwrap();
+    assert!(dst.join("empty_dir").is_dir());
+    assert_eq!(fs::read(dst.join("sub/file.txt")).unwrap(), b"inside");
+    let _ = fs::remove_dir_all(&dst);
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
+#[test]
+fn pack_dir_skips_symlinks_and_avoids_loops() {
+    use std::fs;
+
+    let base = std::env::temp_dir().join(format!("fero_zip_symlink_test_{}", std::process::id()));
+    let src = base.join("src");
+    let outside = base.join("secret.txt");
+    let _ = fs::remove_dir_all(&base);
+
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("ok.txt"), b"ok").unwrap();
+    fs::write(&outside, b"top secret").unwrap();
+
+    // Symlink to outside file and self-referential directory symlink loop.
+    fs::soft_link(&outside, src.join("escape.txt")).unwrap();
+    fs::soft_link(&src, src.join("loop_dir")).unwrap();
+
+    let bytes = ZipWriter::pack_dir(src.to_str().unwrap()).unwrap();
+    let archive = ZipArchive::new(bytes.as_slice()).unwrap();
+    assert_eq!(archive.entries().len(), 1);
+    assert_eq!(archive.entries()[0].name(), "ok.txt");
+    assert!(archive.read_file("escape.txt").is_err());
+
+    let _ = fs::remove_dir_all(&base);
+}
