@@ -18,7 +18,6 @@
 
 use std::{
     collections::HashSet,
-    fmt,
     io::{self, Read},
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -28,6 +27,7 @@ use compress::{
     Compression,
     read::{DeflateDecoder, DeflateEncoder},
 };
+use errors::Error;
 
 const SIG_LOCAL: u32 = 0x04034b50;
 const SIG_CENTRAL: u32 = 0x02014b50;
@@ -44,16 +44,20 @@ const FIXED_TIME: u16 = 0;
 const FIXED_DATE: u16 = (45 << 9) | (1 << 5) | 1;
 
 /// Errors returned by ZIP archive creation, parsing, extraction, and verification.
-#[derive(Debug)]
+#[derive(Debug, Error)]
 pub enum Error {
     /// An entry path failed safety validation (absolute path, `..`, NUL, backslash, or drive
     /// separator).
+    #[error("zip: unsafe entry path '{0}'")]
     UnsafePath(String),
     /// An archive or writer encountered a duplicate entry path.
+    #[error("zip: duplicate entry '{0}'")]
     DuplicateEntry(String),
     /// The input bytes do not form a valid or supported ZIP archive.
+    #[error("zip: {0}")]
     InvalidArchive(String),
     /// An entry uses a compression method other than Store (`0`) or Deflate (`8`).
+    #[error("zip: unsupported compression method {method} for {name}")]
     UnsupportedMethod {
         /// Archive-relative entry path.
         name: String,
@@ -61,6 +65,7 @@ pub enum Error {
         method: u16,
     },
     /// The decompressed payload length did not match the entry's declared uncompressed size.
+    #[error("zip: size mismatch for {name} (expected {expected}, got {actual})")]
     SizeMismatch {
         /// Archive-relative entry path.
         name: String,
@@ -70,6 +75,7 @@ pub enum Error {
         actual: usize,
     },
     /// The decompressed payload failed CRC-32 verification.
+    #[error("zip: crc32 mismatch for {name} (expected {expected:#010x}, got {actual:#010x})")]
     CrcMismatch {
         /// Archive-relative entry path.
         name: String,
@@ -79,64 +85,17 @@ pub enum Error {
         actual: u32,
     },
     /// No entry with the requested path exists in the archive.
+    #[error("zip: entry '{0}' not found")]
     EntryNotFound(String),
     /// A standard 32-bit ZIP format limit was exceeded (entry count, filename length, or size).
+    #[error("zip: limit exceeded: {0}")]
     LimitExceeded(String),
     /// An underlying I/O or compression/decompression error occurred.
-    Io(io::Error),
-}
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            Error::UnsafePath(path) => write!(f, "zip: unsafe entry path '{}'", path),
-            Error::DuplicateEntry(name) => write!(f, "zip: duplicate entry '{}'", name),
-            Error::InvalidArchive(msg) => write!(f, "zip: {}", msg),
-            Error::UnsupportedMethod { name, method } => {
-                write!(f, "zip: unsupported compression method {} for {}", method, name)
-            }
-            Error::SizeMismatch {
-                name,
-                expected,
-                actual,
-            } => {
-                write!(
-                f,
-                "zip: size mismatch for {} (expected {}, got {})",
-                name, expected, actual
-            )
-            }
-            Error::CrcMismatch {
-                name,
-                expected,
-                actual,
-            } => {
-                write!(
-                f,
-                "zip: crc32 mismatch for {} (expected {:#010x}, got {:#010x})",
-                name, expected, actual
-            )
-            }
-            Error::EntryNotFound(name) => write!(f, "zip: entry '{}' not found", name),
-            Error::LimitExceeded(msg) => write!(f, "zip: limit exceeded: {}", msg),
-            Error::Io(err) => write!(f, "zip: {}", err),
-        }
-    }
-}
-
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Error::Io(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<io::Error> for Error {
-    fn from(err: io::Error) -> Error {
-        Error::Io(err)
-    }
+    #[error("zip: {0}")]
+    Io(
+        #[from]
+        io::Error,
+    ),
 }
 
 #[cfg(not(target_arch = "wasm32"))]
